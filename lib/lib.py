@@ -13,9 +13,9 @@ import re
 import asyncio
 import json
 from DrissionPage import errors, SessionPage
+from types import SimpleNamespace
 from zipfile import ZipFile
 from datetime import datetime
-from pymailtm import MailTm, Account
 
 
 def getResourcePath(relative_path):
@@ -800,66 +800,185 @@ class Main():
         except Exception as e:
             return False, f"Proxy {proxy} test failed: {str(e)}"
 
+    MAIL_API_BASES = (
+        "https://api.mail.tm",
+        "https://api.mail.gw",
+    )
+
+    def _getEmailDomains(self, api_base):
+        response = requests.get(
+            f"{api_base}/domains",
+            headers={"accept": "application/ld+json"},
+            timeout=10,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if isinstance(data, list):
+            members = data
+        else:
+            members = data.get("hydra:member") or data.get("member") or []
+        return [
+            item["domain"]
+            for item in members
+            if isinstance(item, dict) and item.get("domain") and item.get("isActive", True)
+        ]
+
     async def generateEmail(self, password=None):
         if password is None:
             password = self.generatePassword()
-        if not hasattr(self, 'mailtm'):
-            self.mailtm = MailTm()
+        if not hasattr(self, "_email_sessions"):
+            self._email_sessions = {}
 
+        providers = list(self.MAIL_API_BASES)
+        preferred = getattr(self, "_preferred_mail_api", None)
+        if preferred in providers:
+            providers.remove(preferred)
+            providers.insert(0, preferred)
+
+        headers = {
+            "accept": "application/ld+json",
+            "Content-Type": "application/json",
+        }
         maxRetries = 3
+        last_error = "No domains available"
+
         for attempt in range(maxRetries):
-            try:
-                domainList = self.mailtm._get_domains_list()
-                if not domainList:
-                    raise Exception("No domains available")
+            for api_base in providers:
+                try:
+                    domainList = self._getEmailDomains(api_base)
+                    if not domainList:
+                        last_error = f"{api_base}: No domains available"
+                        continue
 
-                domain = random.choice(domainList)
-                email_base = re.sub(r'[^a-z0-9]', '', self.generateUsername(scrambled=False).lower())
-                if len(email_base) < 10 or not any(ch.isdigit() for ch in email_base):
-                    email_base += str(random.randint(100, 9999))
-                address = f"{email_base}@{domain}"
+                    domain = random.choice(domainList)
+                    email_base = re.sub(r'[^a-z0-9]', '', self.generateUsername(scrambled=False).lower())
+                    if len(email_base) < 10 or not any(ch.isdigit() for ch in email_base):
+                        email_base += str(random.randint(100, 9999))
+                    address = f"{email_base}@{domain}"
 
-                emailID = requests.post("https://api.mail.tm/accounts", json={"address": address, "password": password}, timeout=10)
-                if emailID.status_code == 201:
-                    try:
-                        emailID_data = emailID.json()
-                        if "id" in emailID_data:
-                            token_response = requests.post(
-                                "https://api.mail.tm/token",
-                                json={"address": address, "password": password},
-                                timeout=10
-                            )
-                            if token_response.status_code == 200:
-                                token_data = token_response.json()
-                                if "token" in token_data:
-                                    return address, password, token_data["token"], emailID
-                                else:
-                                    raise Exception("Token not found in response")
-                            else:
-                                raise Exception(f"Token request failed with status {token_response.status_code}")
-                    except (ValueError, KeyError) as json_error:
-                        raise Exception(f"Invalid JSON response: {json_error}")
-                else:
-                    if attempt < maxRetries - 1:
-                        print(f"Failed to create email with address {address}. Retrying attempt {attempt + 2}/{maxRetries}...")
-                        await asyncio.sleep(5)
-                    else:
-                        raise Exception(f"Failed to create email after {maxRetries} attempts")
-            except Exception as e:
-                if attempt < maxRetries - 1:
-                    print(f"Error creating email: {e}. Retrying attempt {attempt + 2}/{maxRetries}...")
-                    await asyncio.sleep(5)
-                else:
-                    raise Exception(f"Failed to create email after {maxRetries} attempts: {e}")
+                    emailID = requests.post(
+                        f"{api_base}/accounts",
+                        json={"address": address, "password": password},
+                        headers=headers,
+                        timeout=10,
+                    )
+                    if emailID.status_code != 201:
+                        last_error = f"{api_base}: HTTP {emailID.status_code} creating account"
+                        continue
+
+                    emailID_data = emailID.json()
+                    account_id = emailID_data.get("id")
+                    if not account_id:
+                        last_error = f"{api_base}: Account ID missing in response"
+                        continue
+
+                    token_response = requests.post(
+                        f"{api_base}/token",
+                        json={"address": address, "password": password},
+                        headers=headers,
+                        timeout=10,
+                    )
+                    if token_response.status_code != 200:
+                        last_error = f"{api_base}: Token request failed with status {token_response.status_code}"
+                        continue
+
+                    token_data = token_response.json()
+                    token = token_data.get("token")
+                    if not token:
+                        last_error = f"{api_base}: Token not found in response"
+                        continue
+
+                    self._preferred_mail_api = api_base
+                    self._email_sessions[address] = {
+                        "api_base": api_base,
+                        "token": token,
+                        "password": password,
+                        "id": account_id,
+                    }
+                    return address, password, token, emailID
+                except Exception as e:
+                    last_error = f"{api_base}: {e}"
+                    continue
+
+            if attempt < maxRetries - 1:
+                print(f"Error creating email ({last_error}). Retrying attempt {attempt + 2}/{maxRetries}...")
+                await asyncio.sleep(3)
+
+        raise Exception(f"Failed to create email after {maxRetries} attempts: {last_error}")
 
     def fetchVerification(self, address=None, password=None, emailID=None):
         if not address or not password or not emailID:
             raise ValueError("Address, password, and emailID must be provided.")
-        if not hasattr(self, 'mailtm'):
-            self.mailtm = MailTm()
-        if not hasattr(self, 'account'):
-            self.account = Account(emailID, address, password)
-        messages = self.account.get_messages()
+        if not hasattr(self, "_email_sessions"):
+            self._email_sessions = {}
+
+        json_headers = {
+            "accept": "application/ld+json",
+            "Content-Type": "application/json",
+        }
+        session = self._email_sessions.get(address)
+        if session is None:
+            api_base = getattr(self, "_preferred_mail_api", self.MAIL_API_BASES[0])
+            token_resp = requests.post(
+                f"{api_base}/token",
+                json={"address": address, "password": password},
+                headers=json_headers,
+                timeout=10,
+            )
+            token_resp.raise_for_status()
+            session = {
+                "api_base": api_base,
+                "token": token_resp.json()["token"],
+                "password": password,
+            }
+            self._email_sessions[address] = session
+
+        api_base = session["api_base"]
+        auth_headers = {
+            "accept": "application/ld+json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {session['token']}",
+        }
+
+        resp = requests.get(f"{api_base}/messages?page=1", headers=auth_headers, timeout=10)
+        if resp.status_code == 401:
+            token_resp = requests.post(
+                f"{api_base}/token",
+                json={"address": address, "password": password},
+                headers=json_headers,
+                timeout=10,
+            )
+            token_resp.raise_for_status()
+            session["token"] = token_resp.json()["token"]
+            auth_headers["Authorization"] = f"Bearer {session['token']}"
+            resp = requests.get(f"{api_base}/messages?page=1", headers=auth_headers, timeout=10)
+
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, list):
+            members = data
+        else:
+            members = data.get("hydra:member") or data.get("member") or []
+
+        messages = []
+        for message_data in members:
+            msg_id = message_data.get("id")
+            if not msg_id:
+                continue
+            msg_resp = requests.get(f"{api_base}/messages/{msg_id}", headers=auth_headers, timeout=10)
+            if msg_resp.status_code != 200:
+                continue
+            full_msg = msg_resp.json()
+            messages.append(SimpleNamespace(
+                id_=msg_id,
+                from_=message_data.get("from"),
+                to=message_data.get("to"),
+                subject=message_data.get("subject"),
+                intro=message_data.get("intro"),
+                text=full_msg.get("text"),
+                html=full_msg.get("html"),
+                data=message_data,
+            ))
         return messages
 
     def _loadWordLists(self):

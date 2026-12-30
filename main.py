@@ -279,11 +279,15 @@ async def main():
                 print(result[1])
     proxyNumber = len(usableProxies)
 
+    consecutiveEmailFailures = 0
+
     for x in range(int(executionCount)):
         currentPassword = lib.generatePassword(randomPasswordLength) if randomPasswordLength is not None else passw
         captchaPresence = True
         captchaRetries = 0
         maxCaptchaRetries = 5
+        chrome = None
+        emailFailed = False
         while captchaPresence and captchaRetries < maxCaptchaRetries:
             if proxyUsage != "" and usableProxies:
                 try:
@@ -304,15 +308,6 @@ async def main():
             bar.set_description(f"Initial setup completed [{x + 1}/{executionCount}]")
             bar.update(10)
 
-            try:
-                chrome = Chromium(addr_or_opts=co)
-                page = chrome.latest_tab
-                page.set.window.max()
-            except Exception as e:
-                print(f"Failed to initialize browser: {e}")
-                bar.close()
-                continue
-
             accountCookies = []
             email = None
             emailPassword = None
@@ -320,12 +315,25 @@ async def main():
             if verification is True:
                 try:
                     email, emailPassword, token, emailID = await lib.generateEmail(currentPassword)
+                    consecutiveEmailFailures = 0
                     bar.set_description(f"Generated email [{x + 1}/{executionCount}]")
                     bar.update(10)
                 except Exception as e:
                     print(f"Failed to generate email: {e}")
                     bar.close()
-                    continue
+                    emailFailed = True
+                    consecutiveEmailFailures += 1
+                    break
+
+            try:
+                chrome = Chromium(addr_or_opts=co)
+                page = chrome.latest_tab
+                page.set.window.max()
+            except Exception as e:
+                print(f"Failed to initialize browser: {e}")
+                bar.close()
+                captchaRetries += 1
+                continue
 
             try:
                 if captchaBypass != "":
@@ -394,6 +402,7 @@ async def main():
                             print(f"Captcha detected for account {x + 1}, retrying... (Attempt {captchaRetries + 1}/{maxCaptchaRetries})")
                             bar.close()
                             chrome.quit()
+                            chrome = None
                             captchaRetries += 1
                             continue
                     else:
@@ -405,14 +414,21 @@ async def main():
                 print(f"\nAn error occurred\n{e}\n")
                 captchaPresence = False
 
+        if emailFailed:
+            if consecutiveEmailFailures >= 3:
+                print("\nEmail generation failed 3 times in a row across all providers.")
+                print("Check your network/DNS settings (e.g. Cloudflare 1.1.1.1 or Google 8.8.8.8) or disable email verification and try again.")
+                break
+            print(f"Skipping account {x + 1} due to email generation failure.")
+            continue
+
         if captchaRetries >= maxCaptchaRetries:
-            print(f"Max captcha retries reached for account {x + 1}. Skipping this account.")
+            print(f"Max retries reached for account {x + 1}. Skipping this account.")
             try:
-                if 'chrome' in locals():
+                if chrome is not None:
                     chrome.quit()
             except Exception as e:
                 print(f"Warning: Could not quit browser: {e}")
-                pass
             continue
 
         if not captchaPresence:
