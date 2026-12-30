@@ -1,7 +1,6 @@
 import asyncio
 import warnings
 import os
-import sys
 import re
 import pyperclip
 import random
@@ -25,7 +24,7 @@ async def main():
     co.auto_port().mute(True)
 
     print("Checking for updates...")
-    version = await lib.checkUpdate()
+    await lib.checkUpdate()
 
     lib.downloadUngoogledChromium()
 
@@ -294,8 +293,6 @@ async def main():
                 except Exception as e:
                     print(f"Error setting proxy: {e}")
 
-            if "--no-analytics" not in sys.argv:
-                lib.checkAnalytics(version)
             if nameFormat:
                 username = lib.usernameCreator(nameFormat)
             else:
