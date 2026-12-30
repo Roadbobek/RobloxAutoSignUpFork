@@ -95,22 +95,32 @@ async def main():
             else:
                 print("\nPlease enter a valid option.")
 
+    randomPasswordLength = None
     while True:
-        passw = (
-            input(
-                "\033[1m"
-                "\n(RECOMMENDED) Press enter in order to use the default password"
-                "\033[0m"
-                "\nThe password will be used for the account and email.\nIf you prefer to use your own password, do make sure that your password is strong enough.\nThis script has a built in password complexity checker.\nPassword: "
-            )
-            or "Qing762.chy"
+        passw = input(
+            "\033[1m"
+            "\n(RECOMMENDED) Press enter in order to use a randomised password"
+            "\033[0m"
+            "\nThe password will be used for the account and email.\nIf you prefer to use your own password, do make sure that your password is strong enough.\nThis script has a built in password complexity checker.\nPassword: "
         )
-        if passw != "Qing762.chy":
+        if passw != "":
             result = await lib.checkPassword(lib.usernameCreator(), passw)
             print(result)
             if "Password is valid" in result:
                 break
         else:
+            while True:
+                lengthChoice = input(
+                    "\nChoose the randomised password length [8/16/32] (Default: 16): "
+                ).strip()
+                if lengthChoice == "":
+                    randomPasswordLength = 16
+                    break
+                elif lengthChoice in ["8", "16", "32"]:
+                    randomPasswordLength = int(lengthChoice)
+                    break
+                else:
+                    print("\nPlease enter a valid option (8, 16, or 32).")
             break
 
     while True:
@@ -137,9 +147,9 @@ async def main():
         scrambledUsername = None
     else:
         while True:
-            scrambledUsername = input("\nWould you like to use a scrambled username?\nIf no, the script will try to generate a structured username, this might increase generation time. [y/n] (Default: Yes): ")
+            scrambledUsername = input("\nWould you like to use a scrambled username?\nIf no, the script will generate a natural username using varied styles. [y/n] (Default: No): ")
             if scrambledUsername.lower() in ["y", "n", ""]:
-                if scrambledUsername.lower() == "y" or scrambledUsername == "":
+                if scrambledUsername.lower() == "y":
                     scrambledUsername = True
                 else:
                     scrambledUsername = False
@@ -271,6 +281,7 @@ async def main():
     proxyNumber = len(usableProxies)
 
     for x in range(int(executionCount)):
+        currentPassword = lib.generatePassword(randomPasswordLength) if randomPasswordLength is not None else passw
         captchaPresence = True
         captchaRetries = 0
         maxCaptchaRetries = 5
@@ -311,7 +322,7 @@ async def main():
 
             if verification is True:
                 try:
-                    email, emailPassword, token, emailID = await lib.generateEmail(passw)
+                    email, emailPassword, token, emailID = await lib.generateEmail(currentPassword)
                     bar.set_description(f"Generated email [{x + 1}/{executionCount}]")
                     bar.update(10)
                 except Exception as e:
@@ -359,7 +370,7 @@ async def main():
                 currentYear = datetime.now().year - 19
                 page.ele("#YearDropdown", timeout=10).select.by_value(str(currentYear))
                 page.ele("#signup-username", timeout=10).input(username)
-                page.ele("#signup-password", timeout=10).input(passw)
+                page.ele("#signup-password", timeout=10).input(currentPassword)
                 await asyncio.sleep(2)
                 try:
                     page.ele('@@id=signup-checkbox@@class=checkbox').click()
@@ -606,7 +617,7 @@ async def main():
                     chrome.clear_cache()
                     chrome.quit()
 
-                    currentAccount = {"username": username, "password": passw, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
+                    currentAccount = {"username": username, "password": currentPassword, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
                     accounts.append(currentAccount)
                     await lib.saveAccount(currentAccount)
 
@@ -652,7 +663,7 @@ async def main():
                 email = None
                 emailPassword = None
 
-                currentAccount = {"username": username, "password": passw, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
+                currentAccount = {"username": username, "password": currentPassword, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
                 accounts.append(currentAccount)
                 await lib.saveAccount(currentAccount)
 

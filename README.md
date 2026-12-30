@@ -20,7 +20,7 @@ The process begins by utilising the [Mail.tm](https://mail.tm/) service to obtai
 
 - Able to use any Chromium-based browser
 - Able to use non-authenticated proxies
-- Be able to prompt to change to your own password instead of using the default one
+- Be able to prompt to change to your own password instead of using a randomised one (8, 16, or 32 characters)
 - Password complexity checker for custom password
 - Automatically checks if the username generated is taken or not. If yes, a new one would be generated
 - Customizable username prefix
@@ -30,7 +30,7 @@ The process begins by utilising the [Mail.tm](https://mail.tm/) service to obtai
 - Integration with [NopeCHA](https://nopecha.com/) to solve captcha automatically
 - Built in [Ungoogle Chromium (Windows)](https://github.com/ungoogled-software/ungoogled-chromium) installer
 - Compatible with [Roblox Account Manager](https://github.com/ic3w0lf22/Roblox-Account-Manager)
-- Structured username format
+- Natural username generator with varied styles (plus optional scrambled and custom prefix modes)
 - Update checker functionality
 - The script does the job by itself
 - No webdriver required
