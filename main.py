@@ -6,6 +6,7 @@ import pyperclip
 import random
 import locale
 import gc
+import time
 from datetime import datetime
 from DrissionPage import Chromium, ChromiumOptions, errors
 from tqdm import TqdmExperimentalWarning
@@ -15,6 +16,153 @@ from lib.lib import Main, getResourcePath
 
 warnings.filterwarnings("ignore", category=TqdmExperimentalWarning)
 warnings.filterwarnings("ignore", category=UserWarning, module="pkg_resources")
+
+
+def has_roblosecurity_cookie(page):
+    try:
+        return any(c.get("name") == ".ROBLOSECURITY" and c.get("value") for c in page.cookies())
+    except Exception:
+        return False
+
+
+def is_on_home_page(page):
+    try:
+        url = (page.url or "").lower()
+        return "roblox.com/" in url and "/home" in url
+    except Exception:
+        return False
+
+
+def get_signup_form_errors(page):
+    try:
+        found = page.run_js_loaded("""
+            const selectors = [
+                '#signup-usernameInputValidation',
+                '#signup-passwordInputValidation',
+                '#signup-birthdayInputValidation',
+                '#GeneralErrorText',
+                '.signup-error',
+                '.text-error',
+                '[role="alert"]'
+            ];
+            const out = [];
+            for (const sel of selectors) {
+                for (const el of document.querySelectorAll(sel)) {
+                    const style = window.getComputedStyle(el);
+                    if (style && style.display !== 'none' && style.visibility !== 'hidden') {
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        if (txt && !out.includes(txt)) {
+                            out.push(txt);
+                        }
+                    }
+                }
+            }
+            return out;
+        """)
+        return found if isinstance(found, list) else []
+    except Exception:
+        return []
+
+
+def is_signup_button_enabled(page):
+    try:
+        return bool(page.run_js_loaded("""
+            const btn = document.getElementById('signup-button');
+            if (!btn) return false;
+            return !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
+        """))
+    except Exception:
+        return False
+
+
+async def wait_for_signup_button_ready(page, timeout=8.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        form_errors = get_signup_form_errors(page)
+        if form_errors:
+            return False, form_errors
+        if is_signup_button_enabled(page):
+            return True, []
+        await asyncio.sleep(0.25)
+    return is_signup_button_enabled(page), get_signup_form_errors(page)
+
+
+def classify_signup_packet(packet):
+    if not packet or not getattr(packet, "response", None):
+        return "unknown", "Empty signup response", None
+
+    status = packet.response.status
+    headers = packet.response.headers or {}
+    body = packet.response.body
+
+    details = []
+    if isinstance(body, dict):
+        for err in body.get("errors") or []:
+            if isinstance(err, dict):
+                code = err.get("code")
+                msg = err.get("userFacingMessage") or err.get("message") or ""
+                if msg:
+                    details.append(f"[{code}] {msg}" if code is not None else msg)
+        if not details and body.get("message"):
+            details.append(str(body.get("message")))
+    elif isinstance(body, str) and body.strip():
+        details.append(body.strip()[:200])
+
+    detail_text = "; ".join(details) if details else f"HTTP {status}"
+    lower_detail = detail_text.lower()
+
+    if status == 200:
+        return "success", detail_text, None
+
+    retry_after = None
+    raw_retry = headers.get("retry-after")
+    if raw_retry is not None:
+        try:
+            retry_after = max(1, int(float(str(raw_retry).strip())))
+        except ValueError:
+            retry_after = None
+
+    if status == 429 or any(k in lower_detail for k in ("too many", "flood", "rate limit")):
+        return "rate_limit", detail_text, retry_after
+
+    if status == 403:
+        if "rblx-challenge-type" in headers or "challenge" in lower_detail or "captcha" in lower_detail:
+            challenge_type = headers.get("rblx-challenge-type", "")
+            msg = f"{detail_text} ({challenge_type})" if challenge_type else detail_text
+            return "challenge", msg, None
+        if "x-csrf-token" in headers:
+            return "csrf", detail_text, None
+
+    if status == 400:
+        return "validation", detail_text, None
+
+    return "error", f"HTTP {status}: {detail_text}", None
+
+
+def close_browser_safely(chrome, page=None):
+    try:
+        if page is not None:
+            try:
+                page.listen.stop()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        if chrome is not None:
+            chrome.quit()
+    except Exception:
+        pass
+
+
+async def wait_rate_limit_cooldown(seconds, reason=""):
+    if reason:
+        print(f"\nRate limited by Roblox: {reason}")
+    print(f"Pausing for {seconds} seconds before retrying (press Ctrl+C to stop)...")
+    for remaining in range(seconds, 0, -1):
+        print(f"\rResuming in {remaining}s...   ", end="", flush=True)
+        await asyncio.sleep(1)
+    print("\r\033[KResuming account generation...")
 
 
 async def main():
@@ -277,18 +425,55 @@ async def main():
                 usableProxies.append(proxy)
             else:
                 print(result[1])
-    proxyNumber = len(usableProxies)
 
     consecutiveEmailFailures = 0
+    consecutiveRateLimits = 0
+    maxSignupRetries = 3
+    maxRateLimitRetries = 3
 
     for x in range(int(executionCount)):
         currentPassword = lib.generatePassword(randomPasswordLength) if randomPasswordLength is not None else passw
-        captchaPresence = True
-        captchaRetries = 0
-        maxCaptchaRetries = 5
+        signupRetries = 0
+        rateLimitRetries = 0
         chrome = None
+        page = None
+        bar = None
         emailFailed = False
-        while captchaPresence and captchaRetries < maxCaptchaRetries:
+        signupSucceeded = False
+        username = None
+        accountCookies = []
+        email = None
+        emailPassword = None
+        emailID = None
+
+        bar = tqdm(total=100)
+        bar.set_description(f"Initial setup [{x + 1}/{executionCount}]")
+        bar.update(5)
+
+        if verification is True:
+            try:
+                email, emailPassword, token, emailID = await lib.generateEmail(currentPassword)
+                consecutiveEmailFailures = 0
+                bar.set_description(f"Generated email [{x + 1}/{executionCount}]")
+                bar.update(10)
+            except Exception as e:
+                print(f"Failed to generate email: {e}")
+                bar.close()
+                emailFailed = True
+                consecutiveEmailFailures += 1
+
+        if emailFailed:
+            if consecutiveEmailFailures >= 3:
+                print("\nEmail generation failed 3 times in a row across all providers.")
+                print("Check your network/DNS settings (e.g. Cloudflare 1.1.1.1 or Google 8.8.8.8) or disable email verification and try again.")
+                break
+            print(f"Skipping account {x + 1} due to email generation failure.")
+            continue
+
+        while not signupSucceeded and signupRetries < maxSignupRetries:
+            if signupRetries > 0 and randomPasswordLength is not None:
+                currentPassword = lib.generatePassword(randomPasswordLength)
+
             if proxyUsage != "" and usableProxies:
                 try:
                     selectedProxy = random.choice(usableProxies)
@@ -297,71 +482,55 @@ async def main():
                 except Exception as e:
                     print(f"Error setting proxy: {e}")
 
+            now = datetime.now()
+            signupBirthday = f"{now.month:02d}/{now.day:02d}/{now.year - 19}"
             if nameFormat:
-                username = lib.usernameCreator(nameFormat)
+                username = lib.usernameCreator(nameFormat, birthday=signupBirthday)
             else:
-                if scrambledUsername is True:
-                    username = lib.usernameCreator(None, scrambled=True)
-                else:
-                    username = lib.usernameCreator(None, scrambled=False)
-            bar = tqdm(total=100)
-            bar.set_description(f"Initial setup completed [{x + 1}/{executionCount}]")
-            bar.update(10)
+                username = lib.usernameCreator(None, scrambled=(scrambledUsername is True), birthday=signupBirthday)
 
-            accountCookies = []
-            email = None
-            emailPassword = None
-
-            if verification is True:
-                try:
-                    email, emailPassword, token, emailID = await lib.generateEmail(currentPassword)
-                    consecutiveEmailFailures = 0
-                    bar.set_description(f"Generated email [{x + 1}/{executionCount}]")
-                    bar.update(10)
-                except Exception as e:
-                    print(f"Failed to generate email: {e}")
-                    bar.close()
-                    emailFailed = True
-                    consecutiveEmailFailures += 1
-                    break
+            bar.set_description(f"Opening signup page [{x + 1}/{executionCount}] (try {signupRetries + 1}/{maxSignupRetries})")
 
             try:
                 chrome = Chromium(addr_or_opts=co)
                 page = chrome.latest_tab
                 page.set.window.max()
             except Exception as e:
-                print(f"Failed to initialize browser: {e}")
-                bar.close()
-                captchaRetries += 1
+                print(f"\nFailed to initialize browser (attempt {signupRetries + 1}/{maxSignupRetries}): {e}")
+                close_browser_safely(chrome, page)
+                chrome = None
+                page = None
+                signupRetries += 1
+                await asyncio.sleep(2)
                 continue
+
+            outcome_kind = "error"
+            outcome_detail = "Signup did not complete"
+            retry_after = None
 
             try:
                 if captchaBypass != "":
                     page.get(f"https://nopecha.com/setup#{captchaBypass}")
                 page.get("https://www.roblox.com/CreateAccount")
                 try:
-                    lang_result = page.run_js_loaded("return window.navigator.userLanguage || window.navigator.language")
-                    lang = lang_result.split("-")[0] if lang_result and "-" in lang_result else "en"
-                except Exception:
-                    lang = "en"
-                try:
-                    page.ele('@class=btn-cta-lg cookie-btn btn-primary-md btn-min-width', timeout=3).click()
+                    page.ele('@class=btn-cta-lg cookie-btn btn-primary-md btn-min-width', timeout=2).click()
                 except errors.ElementNotFoundError:
                     pass
-                bdaymonthelement = page.ele("#MonthDropdown", timeout=10)
 
+                bdaymonthelement = page.ele("#MonthDropdown", timeout=10)
                 oldLocale = locale.getlocale(locale.LC_TIME)
                 try:
                     locale.setlocale(locale.LC_TIME, 'C')
-                    currentMonth = datetime.now().strftime("%b")
+                    currentMonth = now.strftime("%b")
                 finally:
                     try:
                         locale.setlocale(locale.LC_TIME, oldLocale)
                     except Exception:
                         pass
                 bdaymonthelement.select.by_value(currentMonth)
+
                 bdaydayelement = page.ele("#DayDropdown", timeout=10)
-                currentDay = datetime.now().day
+                currentDay = now.day
                 try:
                     if currentDay <= 9:
                         bdaydayelement.select.by_value(f"0{currentDay}")
@@ -372,85 +541,166 @@ async def main():
                         bdaydayelement.select.by_value(str(currentDay))
                     except Exception as e2:
                         print(f"Warning: Could not set day to {currentDay}, using default. Errors: {e}, {e2}")
-                currentYear = datetime.now().year - 19
+
+                currentYear = now.year - 19
                 page.ele("#YearDropdown", timeout=10).select.by_value(str(currentYear))
-                page.ele("#signup-username", timeout=10).input(username)
-                page.ele("#signup-password", timeout=10).input(currentPassword)
-                await asyncio.sleep(2)
+                page.ele("#signup-username", timeout=10).input(username, clear=True)
+                page.ele("#signup-password", timeout=10).input(currentPassword, clear=True)
                 try:
-                    page.ele('@@id=signup-checkbox@@class=checkbox').click()
+                    checkbox = page.ele('@@id=signup-checkbox@@class=checkbox', timeout=2)
+                    if checkbox:
+                        checkbox.click()
                 except errors.ElementNotFoundError:
                     pass
-                await asyncio.sleep(1)
-                page.ele("@@id=signup-button@@name=signupSubmit@@class=btn-primary-md signup-submit-button btn-full-width", timeout=10).click()
-                bar.set_description(f"Signup submitted [{x + 1}/{executionCount}]")
-                bar.update(20)
 
-                if page.ele(".text-left korea-compliance-description-text-margin-left korea-compliance-description-text-margin-right small text", timeout=5):
-                    print("\nKorean compliance detected, accepting terms...\n")
-                    page.ele("@@id=compliance-privacy-policy-0@@class=checkbox").click()
-                    page.ele("@@id=compliance-privacy-policy-1@@class=checkbox").click()
-                    page.ele("@@id=compliance-privacy-policy-3@@class=checkbox").click()
-                    page.ele("@@id=compliance-privacy-policy-4@@class=checkbox").click()
-                    page.ele("@@id=signup-agreements-button@@class=btn-primary-md signup-submit-button btn-full-width@@name=signupAgreementsSubmit").click()
-
-                try:
-                    captcha = page.get_frame('xpath://*[@id="arkose-iframe"]')
-                    if captcha:
-                        captchaPresence = True
-                        if proxyNumber >= 2 and captchaBypass != "":
-                            print(f"Captcha detected for account {x + 1}, retrying... (Attempt {captchaRetries + 1}/{maxCaptchaRetries})")
-                            bar.close()
-                            chrome.quit()
-                            chrome = None
-                            captchaRetries += 1
-                            continue
+                ready, inline_errors = await wait_for_signup_button_ready(page, timeout=8.0)
+                if not ready:
+                    err_text = "; ".join(inline_errors) if inline_errors else "Sign Up button remained disabled"
+                    if any(k in err_text.lower() for k in ("too many", "rate limit", "try again later")):
+                        outcome_kind, outcome_detail = "rate_limit", err_text
                     else:
-                        captchaPresence = False
-                except errors.ElementNotFoundError:
-                    captchaPresence = False
-
-            except Exception as e:
-                print(f"\nAn error occurred\n{e}\n")
-                captchaPresence = False
-
-        if emailFailed:
-            if consecutiveEmailFailures >= 3:
-                print("\nEmail generation failed 3 times in a row across all providers.")
-                print("Check your network/DNS settings (e.g. Cloudflare 1.1.1.1 or Google 8.8.8.8) or disable email verification and try again.")
-                break
-            print(f"Skipping account {x + 1} due to email generation failure.")
-            continue
-
-        if captchaRetries >= maxCaptchaRetries:
-            print(f"Max retries reached for account {x + 1}. Skipping this account.")
-            try:
-                if chrome is not None:
-                    chrome.quit()
-            except Exception as e:
-                print(f"Warning: Could not quit browser: {e}")
-            continue
-
-        if not captchaPresence:
-            timeout = 10 if captchaBypass == "" else 300
-
-            try:
-                if lang == "en":
-                    page.wait.url_change("https://www.roblox.com/home", timeout=timeout)
+                        outcome_kind, outcome_detail = "validation", err_text
                 else:
-                    page.wait.url_change("https://www.roblox.com/home", timeout=timeout)
-            except errors.TimeoutError:
-                if lang != "en":
-                    try:
-                        page.wait.url_change(f"https://www.roblox.com/{lang}/home", timeout=timeout)
-                    except errors.TimeoutError:
-                        pass
-            bar.set_description(f"Signup process [{x + 1}/{executionCount}]")
-            bar.update(20)
+                    page.listen.start('auth.roblox.com/v2/signup', method='POST')
+                    page.ele("@@id=signup-button@@name=signupSubmit@@class=btn-primary-md signup-submit-button btn-full-width", timeout=10).click()
+                    bar.set_description(f"Signup submitted [{x + 1}/{executionCount}]")
+
+                    if page.ele(".text-left korea-compliance-description-text-margin-left korea-compliance-description-text-margin-right small text", timeout=2):
+                        print("\nKorean compliance detected, accepting terms...\n")
+                        page.ele("@@id=compliance-privacy-policy-0@@class=checkbox").click()
+                        page.ele("@@id=compliance-privacy-policy-1@@class=checkbox").click()
+                        page.ele("@@id=compliance-privacy-policy-3@@class=checkbox").click()
+                        page.ele("@@id=compliance-privacy-policy-4@@class=checkbox").click()
+                        page.ele("@@id=signup-agreements-button@@class=btn-primary-md signup-submit-button btn-full-width@@name=signupAgreementsSubmit").click()
+
+                    challenge_notified = False
+                    wait_deadline = time.monotonic() + 25.0
+                    while time.monotonic() < wait_deadline:
+                        try:
+                            _ = page.url
+                        except Exception:
+                            outcome_kind, outcome_detail = "error", "Browser window closed before signup completed"
+                            break
+
+                        if has_roblosecurity_cookie(page) or is_on_home_page(page):
+                            outcome_kind, outcome_detail = "success", "Authenticated session detected"
+                            break
+
+                        packet = page.listen.wait(timeout=0.5)
+                        if packet:
+                            pkt_kind, pkt_detail, pkt_retry = classify_signup_packet(packet)
+                            if pkt_kind == "csrf":
+                                continue
+                            elif pkt_kind == "success":
+                                outcome_kind, outcome_detail = "success", pkt_detail
+                                break
+                            elif pkt_kind == "rate_limit":
+                                outcome_kind, outcome_detail, retry_after = "rate_limit", pkt_detail, pkt_retry
+                                break
+                            elif pkt_kind == "validation":
+                                outcome_kind, outcome_detail = "validation", pkt_detail
+                                break
+                            elif pkt_kind == "challenge":
+                                outcome_kind, outcome_detail = "challenge", pkt_detail
+                                if not challenge_notified:
+                                    challenge_notified = True
+                                    challenge_wait = 300.0 if captchaBypass != "" else 180.0
+                                    wait_deadline = time.monotonic() + challenge_wait
+                                    print(f"\nHuman verification / CAPTCHA required for account {x + 1} ({username}): {pkt_detail}")
+                                    print(f"Complete the verification in the open browser window (waiting up to {int(challenge_wait)}s)...")
+                                    bar.set_description(f"Waiting for verification [{x + 1}/{executionCount}]")
+                            else:
+                                outcome_kind, outcome_detail = pkt_kind, pkt_detail
+                                break
+
+                        if not challenge_notified:
+                            try:
+                                if page.get_frame('xpath://*[@id="arkose-iframe"]', timeout=0.2):
+                                    challenge_notified = True
+                                    outcome_kind, outcome_detail = "challenge", "Arkose CAPTCHA challenge displayed"
+                                    challenge_wait = 300.0 if captchaBypass != "" else 180.0
+                                    wait_deadline = time.monotonic() + challenge_wait
+                                    print(f"\nHuman verification / CAPTCHA required for account {x + 1} ({username}).")
+                                    print(f"Complete the verification in the open browser window (waiting up to {int(challenge_wait)}s)...")
+                                    bar.set_description(f"Waiting for verification [{x + 1}/{executionCount}]")
+                            except Exception:
+                                pass
+
+                            post_errors = get_signup_form_errors(page)
+                            if post_errors:
+                                err_text = "; ".join(post_errors)
+                                if any(k in err_text.lower() for k in ("too many", "rate limit", "try again later")):
+                                    outcome_kind, outcome_detail = "rate_limit", err_text
+                                else:
+                                    outcome_kind, outcome_detail = "validation", err_text
+                                break
+
+                        await asyncio.sleep(0.25)
+
+                    if outcome_kind == "success":
+                        home_deadline = time.monotonic() + 20.0
+                        while time.monotonic() < home_deadline:
+                            if has_roblosecurity_cookie(page) and is_on_home_page(page):
+                                break
+                            await asyncio.sleep(0.5)
+                        if has_roblosecurity_cookie(page):
+                            signupSucceeded = True
+                            consecutiveRateLimits = 0
+                        else:
+                            outcome_kind = "error"
+                            outcome_detail = "Signup returned 200 but no .ROBLOSECURITY session cookie was set"
+
+            except Exception as e:
+                outcome_kind = "error"
+                outcome_detail = str(e)
+            finally:
+                try:
+                    if page is not None:
+                        page.listen.stop()
+                except Exception:
+                    pass
+
+            if signupSucceeded:
+                break
+
+            close_browser_safely(chrome, page)
+            chrome = None
+            page = None
+
+            if outcome_kind == "rate_limit":
+                consecutiveRateLimits += 1
+                rateLimitRetries += 1
+                cooldown = retry_after if retry_after is not None else min(60 * consecutiveRateLimits, 300)
+                if rateLimitRetries > maxRateLimitRetries:
+                    print(f"\nStill rate limited after {maxRateLimitRetries} cooldown waits ({outcome_detail}). Stopping to avoid further throttling.")
+                    break
+                await wait_rate_limit_cooldown(cooldown, reason=outcome_detail)
+                continue
+
+            signupRetries += 1
+            print(f"\nSignup attempt {signupRetries}/{maxSignupRetries} failed for account {x + 1} ({username}) [{outcome_kind}]: {outcome_detail}")
+            if signupRetries < maxSignupRetries:
+                print("Retrying with a fresh username and browser session...")
+                await asyncio.sleep(2)
+
+        if not signupSucceeded:
+            bar.set_description(f"Skipped failed account [{x + 1}/{executionCount}]")
+            bar.close()
+            close_browser_safely(chrome, page)
+            chrome = None
+            page = None
+            if rateLimitRetries > maxRateLimitRetries:
+                break
+            print(f"Moving on to next account after {signupRetries} failed attempts (nothing saved for {username}).")
+            continue
+
+        if signupSucceeded:
+            bar.set_description(f"Signup confirmed [{x + 1}/{executionCount}]")
+            bar.update(35)
 
             if verification is True:
                 try:
-                    page.ele(".btn-primary-md btn-primary-md btn-min-width").click()
+                    page.ele(".btn-primary-md btn-primary-md btn-min-width", timeout=5).click()
                     if page.ele("@@class=phone-verification-nonpublic-text text-description font-caption-body"):
                         print("Found phone verification element, trying alternative email verification.\n")
                         page.get("https://www.roblox.com/my/account#!/info")
@@ -630,9 +880,12 @@ async def main():
                     chrome.clear_cache()
                     chrome.quit()
 
-                    currentAccount = {"username": username, "password": currentPassword, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
-                    accounts.append(currentAccount)
-                    await lib.saveAccount(currentAccount)
+                    if any(c["name"] == ".ROBLOSECURITY" and c["value"] for c in accountCookies):
+                        currentAccount = {"username": username, "password": currentPassword, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
+                        accounts.append(currentAccount)
+                        await lib.saveAccount(currentAccount)
+                    else:
+                        print(f"\nWarning: .ROBLOSECURITY cookie missing for {username}; not saving unverified account.")
 
                     if 'follow_error' in locals() and follow_error is not None:
                         bar.set_description(f"Finished account generation with errors [{x + 1}/{executionCount}]")
@@ -676,9 +929,12 @@ async def main():
                 email = None
                 emailPassword = None
 
-                currentAccount = {"username": username, "password": currentPassword, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
-                accounts.append(currentAccount)
-                await lib.saveAccount(currentAccount)
+                if any(c["name"] == ".ROBLOSECURITY" and c["value"] for c in accountCookies):
+                    currentAccount = {"username": username, "password": currentPassword, "email": email, "emailPassword": emailPassword, "cookies": accountCookies}
+                    accounts.append(currentAccount)
+                    await lib.saveAccount(currentAccount)
+                else:
+                    print(f"\nWarning: .ROBLOSECURITY cookie missing for {username}; not saving unverified account.")
 
                 bar.set_description(f"Finished account generation [{x + 1}/{executionCount}]")
 

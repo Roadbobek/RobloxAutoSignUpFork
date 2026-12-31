@@ -12,6 +12,7 @@ import shutil
 import re
 import asyncio
 import json
+import time
 from DrissionPage import errors, SessionPage
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -577,9 +578,13 @@ class Main():
         else:
             return None
 
-    def usernameCreator(self, nameFormat=None, scrambled=False):
+    def usernameCreator(self, nameFormat=None, scrambled=False, birthday=None):
         counter = 0
         maxAttempts = 100
+        if birthday is None:
+            now = datetime.now()
+            birthday = f"{now.month:02d}/{now.day:02d}/{now.year - 19}"
+        encoded_birthday = birthday.replace("/", "%2F")
 
         for attempt in range(maxAttempts):
             try:
@@ -593,10 +598,15 @@ class Main():
                         username = self.generateUsername(scrambled=False)
 
                 try:
-                    r = requests.get(
-                        f"https://auth.roblox.com/v2/usernames/validate?request.username={username}&request.birthday=04%2F15%2F02&request.context=Signup",
+                    resp = requests.get(
+                        f"https://auth.roblox.com/v2/usernames/validate?request.username={username}&request.birthday={encoded_birthday}&request.context=Signup",
                         timeout=10
-                    ).json()
+                    )
+                    if resp.status_code == 429:
+                        print("Username validation rate limited (HTTP 429). Waiting 2s...")
+                        time.sleep(2)
+                        continue
+                    r = resp.json()
                 except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                     print(f"Error validating username {username}: {e}")
                     continue
@@ -800,16 +810,24 @@ class Main():
         except Exception as e:
             return False, f"Proxy {proxy} test failed: {str(e)}"
 
-    MAIL_API_BASES = (
-        "https://api.mail.tm",
-        "https://api.mail.gw",
+    MAIL_PROVIDERS = (
+        "mail_tm",
+        "tempmail_lol",
+        "maildrop",
+        "guerrillamail",
+        "mail_gw",
     )
+
+    MAIL_API_BASES = {
+        "mail_tm": "https://api.mail.tm",
+        "mail_gw": "https://api.mail.gw",
+    }
 
     def _getEmailDomains(self, api_base):
         response = requests.get(
             f"{api_base}/domains",
             headers={"accept": "application/ld+json"},
-            timeout=10,
+            timeout=(5, 10),
         )
         response.raise_for_status()
         data = response.json()
@@ -823,88 +841,175 @@ class Main():
             if isinstance(item, dict) and item.get("domain") and item.get("isActive", True)
         ]
 
+    def _buildEmailLocalPart(self):
+        email_base = re.sub(r'[^a-z0-9]', '', self.generateUsername(scrambled=False).lower())
+        if len(email_base) < 10 or not any(ch.isdigit() for ch in email_base):
+            email_base += str(random.randint(100, 9999))
+        return email_base[:24]
+
+    def _createMailTmStyleEmail(self, provider, password):
+        api_base = self.MAIL_API_BASES[provider]
+        headers = {
+            "accept": "application/ld+json",
+            "Content-Type": "application/json",
+        }
+        domainList = self._getEmailDomains(api_base)
+        if not domainList:
+            raise Exception("No domains available")
+
+        domain = random.choice(domainList)
+        address = f"{self._buildEmailLocalPart()}@{domain}"
+
+        emailID = requests.post(
+            f"{api_base}/accounts",
+            json={"address": address, "password": password},
+            headers=headers,
+            timeout=(5, 10),
+        )
+        if emailID.status_code != 201:
+            raise Exception(f"HTTP {emailID.status_code} creating account")
+
+        emailID_data = emailID.json()
+        account_id = emailID_data.get("id")
+        if not account_id:
+            raise Exception("Account ID missing in response")
+
+        token_response = requests.post(
+            f"{api_base}/token",
+            json={"address": address, "password": password},
+            headers=headers,
+            timeout=(5, 10),
+        )
+        if token_response.status_code != 200:
+            raise Exception(f"Token request failed with status {token_response.status_code}")
+
+        token = token_response.json().get("token")
+        if not token:
+            raise Exception("Token not found in response")
+
+        self._email_sessions[address] = {
+            "provider": provider,
+            "api_base": api_base,
+            "token": token,
+            "password": password,
+            "id": account_id,
+        }
+        return address, password, token, emailID
+
+    def _createTempMailLolEmail(self, password):
+        resp = requests.post(
+            "https://api.tempmail.lol/v2/inbox/create",
+            json={},
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            timeout=(5, 10),
+        )
+        if resp.status_code not in (200, 201):
+            raise Exception(f"HTTP {resp.status_code} creating inbox")
+        data = resp.json()
+        address = data.get("address")
+        token = data.get("token")
+        if not address or not token:
+            raise Exception("Missing address or token in response")
+
+        self._email_sessions[address] = {
+            "provider": "tempmail_lol",
+            "token": token,
+            "messages": [],
+        }
+        return address, token, token, token
+
+    def _createMaildropEmail(self, password):
+        mailbox = self._buildEmailLocalPart()
+        query = "query ($mailbox: String!) { inbox(mailbox: $mailbox) { id } }"
+        resp = requests.post(
+            "https://api.maildrop.cc/graphql",
+            json={"query": query, "variables": {"mailbox": mailbox}},
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            timeout=(5, 10),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        if "errors" in payload or "data" not in payload:
+            raise Exception(f"GraphQL error: {payload.get('errors')}")
+
+        address = f"{mailbox}@maildrop.cc"
+        self._email_sessions[address] = {
+            "provider": "maildrop",
+            "mailbox": mailbox,
+        }
+        return address, "N/A (maildrop.cc)", mailbox, mailbox
+
+    def _createGuerrillaMailEmail(self, password):
+        http_session = requests.Session()
+        resp = http_session.get(
+            "https://api.guerrillamail.com/ajax.php",
+            params={"f": "get_email_address", "lang": "en"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=(5, 10),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        address = data.get("email_addr")
+        sid_token = data.get("sid_token")
+        if not address or not sid_token:
+            raise Exception("Missing email_addr or sid_token in response")
+
+        self._email_sessions[address] = {
+            "provider": "guerrillamail",
+            "session": http_session,
+            "sid_token": sid_token,
+        }
+        return address, sid_token, sid_token, sid_token
+
     async def generateEmail(self, password=None):
         if password is None:
             password = self.generatePassword()
         if not hasattr(self, "_email_sessions"):
             self._email_sessions = {}
 
-        providers = list(self.MAIL_API_BASES)
-        preferred = getattr(self, "_preferred_mail_api", None)
+        providers = list(self.MAIL_PROVIDERS)
+        preferred = getattr(self, "_preferred_mail_provider", None)
         if preferred in providers:
             providers.remove(preferred)
             providers.insert(0, preferred)
 
-        headers = {
-            "accept": "application/ld+json",
-            "Content-Type": "application/json",
-        }
         maxRetries = 3
-        last_error = "No domains available"
+        last_summary = "No providers succeeded"
 
         for attempt in range(maxRetries):
-            for api_base in providers:
+            attempt_errors = []
+            for provider in providers:
                 try:
-                    domainList = self._getEmailDomains(api_base)
-                    if not domainList:
-                        last_error = f"{api_base}: No domains available"
+                    if provider in self.MAIL_API_BASES:
+                        result = self._createMailTmStyleEmail(provider, password)
+                    elif provider == "tempmail_lol":
+                        result = self._createTempMailLolEmail(password)
+                    elif provider == "maildrop":
+                        result = self._createMaildropEmail(password)
+                    elif provider == "guerrillamail":
+                        result = self._createGuerrillaMailEmail(password)
+                    else:
                         continue
-
-                    domain = random.choice(domainList)
-                    email_base = re.sub(r'[^a-z0-9]', '', self.generateUsername(scrambled=False).lower())
-                    if len(email_base) < 10 or not any(ch.isdigit() for ch in email_base):
-                        email_base += str(random.randint(100, 9999))
-                    address = f"{email_base}@{domain}"
-
-                    emailID = requests.post(
-                        f"{api_base}/accounts",
-                        json={"address": address, "password": password},
-                        headers=headers,
-                        timeout=10,
-                    )
-                    if emailID.status_code != 201:
-                        last_error = f"{api_base}: HTTP {emailID.status_code} creating account"
-                        continue
-
-                    emailID_data = emailID.json()
-                    account_id = emailID_data.get("id")
-                    if not account_id:
-                        last_error = f"{api_base}: Account ID missing in response"
-                        continue
-
-                    token_response = requests.post(
-                        f"{api_base}/token",
-                        json={"address": address, "password": password},
-                        headers=headers,
-                        timeout=10,
-                    )
-                    if token_response.status_code != 200:
-                        last_error = f"{api_base}: Token request failed with status {token_response.status_code}"
-                        continue
-
-                    token_data = token_response.json()
-                    token = token_data.get("token")
-                    if not token:
-                        last_error = f"{api_base}: Token not found in response"
-                        continue
-
-                    self._preferred_mail_api = api_base
-                    self._email_sessions[address] = {
-                        "api_base": api_base,
-                        "token": token,
-                        "password": password,
-                        "id": account_id,
-                    }
-                    return address, password, token, emailID
+                    self._preferred_mail_provider = provider
+                    return result
                 except Exception as e:
-                    last_error = f"{api_base}: {e}"
+                    attempt_errors.append(f"{provider}: {e}")
                     continue
 
+            last_summary = " | ".join(attempt_errors) if attempt_errors else "No providers succeeded"
             if attempt < maxRetries - 1:
-                print(f"Error creating email ({last_error}). Retrying attempt {attempt + 2}/{maxRetries}...")
+                print(f"Error creating email ({last_summary}). Retrying attempt {attempt + 2}/{maxRetries}...")
                 await asyncio.sleep(3)
 
-        raise Exception(f"Failed to create email after {maxRetries} attempts: {last_error}")
+        raise Exception(f"Failed to create email after {maxRetries} attempts: {last_summary}")
+
+    @staticmethod
+    def _normalizeHtmlField(html_val):
+        if isinstance(html_val, list):
+            return html_val
+        if isinstance(html_val, str) and html_val:
+            return [html_val]
+        return []
 
     def fetchVerification(self, address=None, password=None, emailID=None):
         if not address or not password or not emailID:
@@ -912,46 +1017,159 @@ class Main():
         if not hasattr(self, "_email_sessions"):
             self._email_sessions = {}
 
-        json_headers = {
-            "accept": "application/ld+json",
-            "Content-Type": "application/json",
-        }
         session = self._email_sessions.get(address)
         if session is None:
-            api_base = getattr(self, "_preferred_mail_api", self.MAIL_API_BASES[0])
+            provider = getattr(self, "_preferred_mail_provider", "mail_tm")
+            api_base = self.MAIL_API_BASES.get(provider, self.MAIL_API_BASES["mail_tm"])
+            json_headers = {
+                "accept": "application/ld+json",
+                "Content-Type": "application/json",
+            }
             token_resp = requests.post(
                 f"{api_base}/token",
                 json={"address": address, "password": password},
                 headers=json_headers,
-                timeout=10,
+                timeout=(5, 10),
             )
             token_resp.raise_for_status()
             session = {
+                "provider": provider if provider in self.MAIL_API_BASES else "mail_tm",
                 "api_base": api_base,
                 "token": token_resp.json()["token"],
                 "password": password,
             }
             self._email_sessions[address] = session
 
+        provider = session.get("provider", "mail_tm")
+
+        if provider == "tempmail_lol":
+            resp = requests.get(
+                "https://api.tempmail.lol/v2/inbox",
+                params={"token": session["token"]},
+                headers={"Accept": "application/json"},
+                timeout=(5, 10),
+            )
+            resp.raise_for_status()
+            emails = resp.json().get("emails") or []
+            for item in emails:
+                text_body = item.get("body") or ""
+                html_list = self._normalizeHtmlField(item.get("html"))
+                session["messages"].append(SimpleNamespace(
+                    id_=str(item.get("date", "")),
+                    from_=item.get("from"),
+                    to=item.get("to"),
+                    subject=item.get("subject"),
+                    intro=text_body[:120],
+                    text=text_body if text_body else (html_list[0] if html_list else ""),
+                    html=html_list,
+                    data=item,
+                ))
+            return list(session["messages"])
+
+        if provider == "maildrop":
+            mailbox = session["mailbox"]
+            list_query = "query ($mailbox: String!) { inbox(mailbox: $mailbox) { id headerfrom subject date } }"
+            resp = requests.post(
+                "https://api.maildrop.cc/graphql",
+                json={"query": list_query, "variables": {"mailbox": mailbox}},
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                timeout=(5, 10),
+            )
+            resp.raise_for_status()
+            inbox_items = (resp.json().get("data") or {}).get("inbox") or []
+            messages = []
+            msg_query = "query ($mailbox: String!, $id: String!) { message(mailbox: $mailbox, id: $id) { id headerfrom subject date data html } }"
+            for item in inbox_items:
+                msg_id = item.get("id")
+                if not msg_id:
+                    continue
+                msg_resp = requests.post(
+                    "https://api.maildrop.cc/graphql",
+                    json={"query": msg_query, "variables": {"mailbox": mailbox, "id": msg_id}},
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    timeout=(5, 10),
+                )
+                if msg_resp.status_code != 200:
+                    continue
+                full_msg = (msg_resp.json().get("data") or {}).get("message") or {}
+                html_list = self._normalizeHtmlField(full_msg.get("html"))
+                raw_data = full_msg.get("data") or ""
+                messages.append(SimpleNamespace(
+                    id_=msg_id,
+                    from_=full_msg.get("headerfrom") or item.get("headerfrom"),
+                    to=address,
+                    subject=full_msg.get("subject") or item.get("subject"),
+                    intro=(full_msg.get("subject") or "")[:120],
+                    text=html_list[0] if html_list else raw_data,
+                    html=html_list,
+                    data=full_msg,
+                ))
+            return messages
+
+        if provider == "guerrillamail":
+            http_session = session["session"]
+            sid_token = session["sid_token"]
+            resp = http_session.get(
+                "https://api.guerrillamail.com/ajax.php",
+                params={"f": "check_email", "seq": "0", "sid_token": sid_token},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=(5, 10),
+            )
+            resp.raise_for_status()
+            mail_list = resp.json().get("list") or []
+            messages = []
+            for item in mail_list:
+                mail_id = str(item.get("mail_id", ""))
+                mail_from = str(item.get("mail_from", ""))
+                if not mail_id or mail_id == "1" or "guerrillamail" in mail_from.lower():
+                    continue
+                msg_resp = http_session.get(
+                    "https://api.guerrillamail.com/ajax.php",
+                    params={"f": "fetch_email", "email_id": mail_id, "sid_token": sid_token},
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=(5, 10),
+                )
+                if msg_resp.status_code != 200:
+                    continue
+                full_msg = msg_resp.json()
+                mail_body = full_msg.get("mail_body") or ""
+                html_list = self._normalizeHtmlField(mail_body)
+                messages.append(SimpleNamespace(
+                    id_=mail_id,
+                    from_=full_msg.get("mail_from") or mail_from,
+                    to=address,
+                    subject=full_msg.get("mail_subject") or item.get("mail_subject"),
+                    intro=item.get("mail_excerpt") or "",
+                    text=mail_body,
+                    html=html_list,
+                    data=full_msg,
+                ))
+            return messages
+
+        # mail.tm / mail.gw
         api_base = session["api_base"]
+        json_headers = {
+            "accept": "application/ld+json",
+            "Content-Type": "application/json",
+        }
         auth_headers = {
             "accept": "application/ld+json",
             "Content-Type": "application/json",
             "Authorization": f"Bearer {session['token']}",
         }
 
-        resp = requests.get(f"{api_base}/messages?page=1", headers=auth_headers, timeout=10)
+        resp = requests.get(f"{api_base}/messages?page=1", headers=auth_headers, timeout=(5, 10))
         if resp.status_code == 401:
             token_resp = requests.post(
                 f"{api_base}/token",
                 json={"address": address, "password": password},
                 headers=json_headers,
-                timeout=10,
+                timeout=(5, 10),
             )
             token_resp.raise_for_status()
             session["token"] = token_resp.json()["token"]
             auth_headers["Authorization"] = f"Bearer {session['token']}"
-            resp = requests.get(f"{api_base}/messages?page=1", headers=auth_headers, timeout=10)
+            resp = requests.get(f"{api_base}/messages?page=1", headers=auth_headers, timeout=(5, 10))
 
         resp.raise_for_status()
         data = resp.json()
@@ -965,7 +1183,7 @@ class Main():
             msg_id = message_data.get("id")
             if not msg_id:
                 continue
-            msg_resp = requests.get(f"{api_base}/messages/{msg_id}", headers=auth_headers, timeout=10)
+            msg_resp = requests.get(f"{api_base}/messages/{msg_id}", headers=auth_headers, timeout=(5, 10))
             if msg_resp.status_code != 200:
                 continue
             full_msg = msg_resp.json()
@@ -976,7 +1194,7 @@ class Main():
                 subject=message_data.get("subject"),
                 intro=message_data.get("intro"),
                 text=full_msg.get("text"),
-                html=full_msg.get("html"),
+                html=self._normalizeHtmlField(full_msg.get("html")),
                 data=message_data,
             ))
         return messages
